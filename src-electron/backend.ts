@@ -3,6 +3,7 @@ import { randomBytes } from 'node:crypto';
 import { existsSync, readdirSync, statSync } from 'node:fs';
 import { cp, mkdir, readFile, writeFile } from 'node:fs/promises';
 import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 
 export interface WallosSystemInfo {
@@ -115,7 +116,7 @@ export function resolvePhpBinaryPath(appRoot: string, packaged: boolean, explici
   }
 
   if (process.platform === 'win32') {
-    const localAppData = process.env.LOCALAPPDATA;
+    const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
     if (localAppData) {
       const wingetRoot = path.join(localAppData, 'Microsoft', 'WinGet', 'Packages');
       if (existsSync(wingetRoot)) {

@@ -1,5 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync, readdirSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -41,8 +42,9 @@ function resolvePhpBin() {
   if (existsSync(localBundled)) {
     return localBundled;
   }
-  if (process.platform === 'win32' && process.env.LOCALAPPDATA) {
-    const wingetRoot = path.join(process.env.LOCALAPPDATA, 'Microsoft', 'WinGet', 'Packages');
+  if (process.platform === 'win32') {
+    const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+    const wingetRoot = path.join(localAppData, 'Microsoft', 'WinGet', 'Packages');
     if (existsSync(wingetRoot)) {
       const dirs = readdirSync(wingetRoot, { withFileTypes: true })
         .filter((d) => d.isDirectory() && d.name.startsWith('PHP.PHP.'))
