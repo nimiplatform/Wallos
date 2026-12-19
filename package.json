@@ -1,52 +1,55 @@
 {
   "name": "wallos",
   "version": "6.2.0",
-  "license": "GPL-3.0-or-later",
   "private": true,
   "type": "module",
-  "description": "Local-first personal subscription and recurring bill tracker adapted from Wallos, with multi-currency conversion, renewal calendar, 12-month cost projection, on-demand Nimi AI Subscription Auditor, and ezBookkeeping ledger handoff.",
+  "description": "Wallos — real upstream PHP + SQLite3 personal subscription and recurring bill tracker packaged as a native Nimi Desktop app with an on-demand AI Subscription Auditor and cross-app ezBookkeeping and subscriptions integrations.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/nimiplatform/wallos.git"
+  },
   "author": "Henrique (ellite) and Wallos contributors; Nimi adaptation contributors",
+  "license": "GPL-3.0-or-later",
+  "bugs": {
+    "url": "https://github.com/nimiplatform/wallos/issues"
+  },
   "packageManager": "pnpm@10.34.9",
   "engines": {
-    "node": ">=24.24.0 <25.0.0",
-    "pnpm": ">=10.34.9"
+    "node": ">=24.24.0 <25.0.0"
   },
+  "main": "dist-electron/main.js",
   "scripts": {
     "dev": "nimi-app dev --shell electron",
     "dev:shell": "nimi-app dev",
-    "dev:renderer": "node ./node_modules/vite/bin/vite.js --host 127.0.0.1 --port 4443 --strictPort",
-    "dev:web-renderer": "node ./node_modules/vite/bin/vite.js --host 127.0.0.1 --port 4443 --strictPort",
-    "build": "vite build",
-    "build:web": "vite build --mode web --outDir dist-web",
-    "preview": "vite preview",
-    "typecheck": "tsc --noEmit",
-    "test:app": "vitest run",
-    "sync": "nimi-app sync",
+    "dev:electron": "nimi-app dev --shell electron",
+    "dev:renderer": "node scripts/dev-renderer.mjs",
+    "build": "node scripts/build-overlay.mjs",
+    "build:wallos-runtime": "node scripts/prepare-wallos-runtime.mjs",
+    "build:electron": "tsc -p tsconfig.electron.json && node scripts/bundle-electron-preload.mjs && node scripts/prepare-wallos-runtime.mjs",
+    "build:electron:production": "node scripts/clean-electron-production.mjs && corepack pnpm run build && corepack pnpm run build:electron && node scripts/package-electron-production.mjs",
+    "typecheck": "tsc -p tsconfig.electron.json --noEmit && tsc -p tsconfig.nimi.json --noEmit",
+    "test": "vitest run --config vitest.config.ts",
+    "test:app": "vitest run --config vitest.config.ts",
     "check": "nimi-app check",
-    "pack": "nimi-app pack"
+    "sync": "nimi-app sync",
+    "pack": "nimi-app pack",
+    "postinstall": "install-electron --no"
   },
   "dependencies": {
-    "lucide-react": "^1.89.0",
-    "react": "^19.3.1",
-    "react-dom": "^19.3.1",
-    "@nimiplatform/sdk": "^0.26.0",
-    "@nimiplatform/app-shell": "^0.26.0"
+    "@nimiplatform/app-shell": "^0.26.0",
+    "@nimiplatform/kit": "^0.26.0",
+    "@nimiplatform/sdk": "^0.26.0"
   },
   "devDependencies": {
-    "@tailwindcss/vite": "^4.3.5",
-    "@testing-library/dom": "^10.4.2",
-    "@testing-library/jest-dom": "^6.6.3",
-    "@testing-library/react": "^16.3.3",
-    "@types/node": "^24.19.5",
-    "@types/react": "^19.3.3",
-    "@types/react-dom": "^19.3.0",
-    "@vitejs/plugin-react": "^6.3.1",
-    "jsdom": "^31.1.0",
-    "tailwindcss": "^4.3.5",
-    "typescript": "^6.0.3",
-    "vite": "^8.4.2",
-    "vitest": "^5.1.2",
+    "@electron/packager": "^20.3.0",
     "@nimiplatform/app-tools": "^0.17.0",
-    "@nimiplatform/nimi-coding": "^0.7.1"
+    "@nimiplatform/nimi-coding": "0.7.1",
+    "@types/node": "^24.19.2",
+    "electron": "45.7.0",
+    "esbuild": "^0.28.2",
+    "pngjs": "^7.0.0",
+    "typescript": "^5.9.2",
+    "vitest": "^4.1.12",
+    "yaml": "^2.9.1"
   }
 }

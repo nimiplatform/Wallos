@@ -4,48 +4,55 @@ profile: standalone
 app_id: io.github.nimiplatform.wallos
 public_slug: wallos
 carriers:
-  - managed-web
-  - web
-routing_mode: spa
+  - native
 surface_tone: auto
 access_mode: guest-preview
 locales:
   en:
     display_name: Wallos
-    summary: Local-first personal subscription and recurring bill tracker with multi-currency conversion, renewal calendar, 12-month cost projection, on-demand AI Subscription Auditor, and one-click ezBookkeeping ledger recording.
+    summary: Local-first personal subscription and recurring bill tracker powered by upstream Wallos PHP + SQLite3, with renewal calendar, multi-currency conversion, on-demand Nimi AI Subscription Auditor, and cross-app ezBookkeeping ledger integration.
   zh:
     display_name: Wallos 订阅账单管家
-    summary: 本地优先的个人订阅与周期账单管理工具，支持多币种折算、续费日历、12 个月支出预测、按需 AI 订阅审计以及一键入账至 ezBookkeeping。
+    summary: 本地优先的个人订阅与周期账单管理工具，内置原版 Wallos PHP 与 SQLite3 引擎，支持续费日历、多币种折算、按需 Nimi AI 订阅审计以及跨应用 ezBookkeeping 入账集成。
 app_access:
   - runtime.consume
+  - integration.provide
   - integration.consume
 ai_slots:
   - slot_id: auditor
     capability_contract: text.generate
     label: AI Subscription Auditor
-    description: Analyzes active subscriptions for overlaps, unused spend, and annual-billing savings, and parses natural-language descriptions into structured subscription drafts.
+    description: Reads live subscriptions, billing cycles, and currencies from your local Wallos SQLite database to audit overlaps, unused spend, and annual-billing savings opportunities.
     required: true
 storage_policy:
-  kind: nimi-mediated-default
-build:
-  output_dir: dist/renderer
-  build_command: pnpm run build
-  test_command: pnpm run test:app
-  targets:
-    desktop-universal:
-      payload_path: dist/renderer
-      runtime_entry: payload/index.html
-      build_command: pnpm run build
-    web:
-      payload_path: dist-web
-      runtime_entry: payload/index.html
-      build_command: pnpm run build:web
+  kind: app-owned-os-storage
+  os_storage_disclosure:
+    - path_pattern: Electron userData within the Nimi host profile (wallos-data/db/wallos.db)
+      purpose: Local SQLite3 Wallos database storing subscriptions, currencies, exchange rates, categories, payment methods, household members, notifications, and settings
+      expected_size_band: A few hundred KB to tens of MB depending on subscription history
+    - path_pattern: Electron userData within the Nimi host profile (wallos-data/images/uploads/logos/)
+      purpose: Local uploaded subscription logos, custom payment method icons, and user avatars
+      expected_size_band: A few MB to hundreds of MB depending on uploaded logos
+    - path_pattern: Electron userData within the Nimi host profile (wallos-data/sessions/)
+      purpose: Local PHP session files for the embedded loopback Wallos server
+      expected_size_band: Under 1 MB
 local_development:
   electron:
     renderer_origin: http://127.0.0.1:4443
-  web:
-    command: pnpm run dev:web-renderer
-    local_port: 4443
+    host_source_directory: src-electron
+build:
+  output_dir: dist/renderer
+  build_command: pnpm run build:electron:production
+  test_command: pnpm run test:app
+  targets:
+    windows-x86_64:
+      payload_path: dist-electron-package/wallos-nimi-shell-win32-x64
+      runtime_entry: payload/wallos-nimi-shell.exe
+      build_command: pnpm run build:electron:production
+    macos-aarch64:
+      payload_path: dist-electron-package/wallos-nimi-shell-darwin-arm64
+      runtime_entry: payload/wallos-nimi-shell.app/Contents/MacOS/wallos-nimi-shell
+      build_command: pnpm run build:electron:production
 safety_profile:
   intended_audience: general
   content_descriptors: []

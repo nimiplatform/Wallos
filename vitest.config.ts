@@ -1,22 +1,16 @@
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'vitest/config';
-import react from '@vitejs/plugin-react';
-
-const rootDir = path.dirname(fileURLToPath(import.meta.url));
 
 export default defineConfig({
-  root: rootDir,
-  plugins: [react()],
-  resolve: {
-    alias: {
-      '@': path.resolve(rootDir, 'src'),
-    },
-  },
   test: {
-    environment: 'jsdom',
-    globals: true,
-    setupFiles: [path.resolve(rootDir, 'src/test/setup.ts')],
-    include: ['src/**/*.test.{ts,tsx}'],
+    environment: 'node',
+    include: [
+      'tests/nimi/**/*.test.ts',
+    ],
+    clearMocks: true,
+    restoreMocks: true,
+    mockReset: true,
+    isolate: true,
+    testTimeout: 45_000,
+    hookTimeout: 45_000,
   },
 });

@@ -1,25 +1,27 @@
-# Wallos (Nimi App)
+# Wallos (Nimi Native Desktop App)
 
-Local-first personal subscription and recurring bill tracker adapted from [ellite/Wallos](https://github.com/ellite/Wallos) (upstream baseline `v6.2.0`, commit `b026713`, licensed under GPL-3.0 — see `LICENSE.md`).
+Real upstream [Wallos](https://github.com/ellite/Wallos) (`v6.2.0`, PHP 8.3+ + SQLite3) packaged as a local-first Nimi `native` Electron App.
 
-## Overview
+## Architecture
 
-This Nimi adaptation replaces the upstream PHP/NGINX/Docker/SQLite server stack with a local-first React + TypeScript + Vite + Tailwind v4 client (`managed-web` + `web` carriers, `access_mode: guest-preview`, port `4443`) while preserving Wallos's visual language, billing-cycle normalization, end-of-month renewal schedule clamping, multi-currency conversion, renewal calendar, 12-month spending projection, and AI subscription auditing workflow.
+- **`upstream-wallos/`**: Unmodified upstream Wallos PHP + SQLite3 application (`b0267137`).
+- **`src-electron/`**: Supervising Electron host (`main.ts`, `preload.cts`), embedded loopback PHP + SQLite3 runtime manager (`backend.ts`), host-key-gated PHP router & first-boot initializer (`wallos-router.php`, `wallos-bootstrap.php`), and Nimi `integration.provide` companion (`subscriptions-companion.ts` providing `io.github.nimiplatform.wallos.subscriptions.v1`).
+- **`src-nimi/`**: Non-intrusive `<nimi-shell>` sibling bootstrap (`shell-bootstrap.ts`) and on-demand **Subscription Copilot** modal (`overlay.ts`, `subscription-copilot.ts`) providing:
+  - AI Subscription Auditor (`auditor` slot via `text.generate`) grounded in live SQLite subscriptions
+  - Cross-app `ezBookkeeping` expense recording (`io.github.nimiplatform.ezbookkeeping.ledger.v1` / `ledger.record_transaction`) with strict fail-closed `preferredTargetRef` binding
+- **Isolated OS Storage**: Mutable Wallos data (`db/wallos.db`, `images/uploads/logos/`, `.tmp/`, `sessions/`, `php.ini`) lives inside Electron `userData/wallos-data/` scoped to the Nimi host profile.
 
-## Nimi Capabilities
-
-- **On-demand AI Subscription Auditor** (`ai_slots`: `auditor` / `text.generate`): analyzes active subscriptions for overlaps, unused spend, and annual-billing savings, and parses natural-language subscription descriptions into structured drafts.
-- **Cross-app `integration.consume`**: sends individual subscription renewals directly to `ezBookkeeping` via `io.github.nimiplatform.ezbookkeeping.ledger.v1` (`ledger.record_transaction`).
-- **Non-intrusive shell**: `<nimi-shell>` mounts as an empty sibling of `#root` with zero permanent Nimi chrome and no startup runtime prompts. Local `localStorage` data is preserved across transient disconnects.
-
-## Development Commands
+## Development & Verification
 
 ```bash
 pnpm install
-pnpm run sync
-pnpm run test:app
+pnpm run typecheck
 pnpm run build
-pnpm run build:web
-pnpm run check
-pnpm run pack
+pnpm run build:electron
+pnpm run test:app
+pnpm exec nimi-app check
 ```
+
+## License
+
+GNU General Public License v3.0 or later (`GPL-3.0-or-later`). See [LICENSE](LICENSE).
