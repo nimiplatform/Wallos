@@ -198,8 +198,92 @@ void app.whenReady().then(async () => {
       );
     }
 
+async function buildProtocolCookieHeader(url: string, requestCookie: string | null): Promise<string> {
+  const stored = await session.defaultSession.cookies.get({ url });
+  const pairs = new Map<string, string>();
+  for (const cookie of stored) {
+    pairs.set(cookie.name, cookie.value);
+  }
+  if (requestCookie) {
+    for (const part of requestCookie.split(';')) {
+      const idx = part.indexOf('=');
+      if (idx > 0) {
+        const name = part.slice(0, idx).trim();
+        const value = part.slice(idx + 1).trim();
+        if (name && !pairs.has(name)) {
+          pairs.set(name, value);
+        }
+      }
+    }
+  }
+  return Array.from(pairs.entries()).map(([k, v]) => `${k}=${v}`).join('; ');
+}
+
+async function persistProtocolSetCookies(originUrl: string, headers: Headers): Promise<void> {
+  const setCookies = typeof headers.getSetCookie === 'function' ? headers.getSetCookie() : [];
+  for (const raw of setCookies) {
+    const parts = raw.split(';').map((p) => p.trim()).filter(Boolean);
+    const first = parts.shift();
+    if (!first) continue;
+    const eq = first.indexOf('=');
+    if (eq <= 0) continue;
+    const name = first.slice(0, eq).trim();
+    const value = first.slice(eq + 1).trim();
+    if (!name) continue;
+    let cookiePath = '/';
+    let httpOnly = false;
+    let secure = originUrl.startsWith('https://');
+    let sameSite: 'unspecified' | 'no_restriction' | 'lax' | 'strict' = 'lax';
+    let expirationDate: number | undefined;
+    let remove = false;
+    for (const attr of parts) {
+      const [rawKey, ...rest] = attr.split('=');
+      const key = (rawKey ?? '').trim().toLowerCase();
+      const val = rest.join('=').trim();
+      if (key === 'path' && val) cookiePath = val;
+      else if (key === 'httponly') httpOnly = true;
+      else if (key === 'secure') secure = true;
+      else if (key === 'samesite') {
+        const lower = val.toLowerCase();
+        if (lower === 'strict') sameSite = 'strict';
+        else if (lower === 'none') sameSite = 'no_restriction';
+        else sameSite = 'lax';
+      } else if (key === 'max-age') {
+        const secs = Number.parseInt(val, 10);
+        if (Number.isFinite(secs)) {
+          if (secs <= 0) remove = true;
+          else expirationDate = Math.floor(Date.now() / 1000) + secs;
+        }
+      } else if (key === 'expires') {
+        const ms = Date.parse(val);
+        if (Number.isFinite(ms)) {
+          if (ms <= Date.now()) remove = true;
+          else expirationDate = Math.floor(ms / 1000);
+        }
+      }
+    }
+    if (remove || value === 'deleted') {
+      await session.defaultSession.cookies.remove(originUrl, name).catch(() => {});
+    } else {
+      await session.defaultSession.cookies.set({
+        url: originUrl,
+        name,
+        value,
+        path: cookiePath,
+        httpOnly,
+        secure: originUrl.startsWith('https://') ? secure : false,
+        sameSite,
+        ...(expirationDate !== undefined ? { expirationDate } : {}),
+      }).catch(() => {});
+    }
+  }
+}
+
     try {
-      return await backend.proxyRequest(url.pathname, url.search, request, renderer.origin);
+      const cookieHeader = await buildProtocolCookieHeader(request.url, request.headers.get('cookie'));
+      const response = await backend.proxyRequest(url.pathname, url.search, request, renderer.origin, cookieHeader || undefined);
+      await persistProtocolSetCookies(renderer.origin, response.headers);
+      return response;
     } catch (error) {
       process.stderr.write(`[wallos-proxy] ${error instanceof Error ? error.message : String(error)}\n`);
       return Response.json(
