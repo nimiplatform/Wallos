@@ -1,9 +1,15 @@
 import path from 'node:path';
-import { existsSync, statSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { app, BrowserWindow, ipcMain, Menu, net, protocol, session, webContents } from 'electron';
 import { configureNimiElectronAppHostProfile } from '@nimiplatform/kit/shell/electron/host-profile';
-import { isWallosApiPath, isWallosBlockedStaticPath, WallosBackend } from './backend.js';
+import {
+  hasUnsafeRawRequestPath,
+  isWallosApiPath,
+  resolveWallosOverlayStaticFile,
+  resolveWallosPublicStaticFile,
+  WallosBackend,
+} from './backend.js';
 import { SubscriptionsCompanion } from './subscriptions-companion.js';
 
 declare const __NIMI_ELECTRON_PRODUCTION__: boolean;
@@ -73,130 +79,6 @@ const chromeHost = createNimiElectronAppChromeHost({
 protocol.registerSchemesAsPrivileged([
   NIMI_ELECTRON_APP_ASSET_PROTOCOL_REGISTRATION,
 ]);
-
-function resolveStaticFileInside(baseDir: string, urlPathname: string): string | null {
-  let decoded: string;
-  try {
-    decoded = decodeURIComponent(urlPathname);
-  } catch {
-    return null;
-  }
-  if (decoded.includes('\0') || isWallosBlockedStaticPath(decoded)) {
-    return null;
-  }
-  const resolved = path.resolve(baseDir, `.${decoded}`);
-  const normalizedBase = path.resolve(baseDir);
-  const within = process.platform === 'win32'
-    ? resolved.toLowerCase().startsWith(`${normalizedBase.toLowerCase()}${path.sep}`)
-    : resolved.startsWith(`${normalizedBase}${path.sep}`);
-  if (!within || !existsSync(resolved)) {
-    return null;
-  }
-  try {
-    return statSync(resolved).isFile() ? resolved : null;
-  } catch {
-    return null;
-  }
-}
-
-void app.whenReady().then(async () => {
-  if (process.platform === 'darwin' && !IS_PRODUCTION_BUNDLE && windowIcon) {
-    app.dock?.setIcon(windowIcon);
-  }
-
-  backend = new WallosBackend({
-    appRoot,
-    userDataDir: app.getPath('userData'),
-    packaged: IS_PRODUCTION_BUNDLE,
-    injectNimiOverlay: true,
-    autoSetupLocalUser: true,
-  });
-  void backend.waitForReady().then(
-    ({ systemInfo }) => {
-      process.stdout.write(
-        `[wallos-backend] Ready: Wallos ${systemInfo.wallos_version} (PHP ${systemInfo.php_version}, SQLite ${systemInfo.sqlite_version})\n`,
-      );
-    },
-    (error: unknown) => {
-      process.stderr.write(`[wallos-backend] ${error instanceof Error ? error.message : String(error)}\n`);
-    },
-  );
-
-  registerNimiElectronAppBridge({
-    chromeHost,
-    appId: APP_ID,
-    allowedRendererUrls,
-    assetMediaPlatform: { protocol, webRequest: session.defaultSession.webRequest, webContents },
-    ipcMain,
-    onSessionReady: (services) => {
-      companion?.stop();
-      if (!backend) {
-        return;
-      }
-      const nextCompanion = new SubscriptionsCompanion(services.integration, backend);
-      companion = nextCompanion;
-      void nextCompanion.serve().catch((error: unknown) => {
-        process.stderr.write(
-          `[wallos-subscriptions-companion] ${error instanceof Error ? error.message : 'Unavailable'}\n`,
-        );
-      });
-    },
-    onSessionInvalidated: () => {
-      companion?.stop();
-      companion = undefined;
-      resetAccountScopedRenderer();
-    },
-  });
-
-  const renderer = new URL(rendererUrl);
-  const overlayBaseDir = path.join(appRoot, 'dist', 'renderer');
-  const wallosDataDir = backend.getDataDir();
-
-  protocol.handle(renderer.protocol.slice(0, -1), async (request) => {
-    const url = new URL(request.url);
-    if (url.host !== renderer.host) {
-      return new Response(null, { status: 403 });
-    }
-
-    // Serve our on-demand Nimi overlay assets under /_nimi/* (except /_nimi/api/* which goes to PHP)
-    if (url.pathname.startsWith('/_nimi/') && !url.pathname.startsWith('/_nimi/api/')) {
-      if (developmentRendererUrl) {
-        return net.fetch(request, { bypassCustomProtocolHandlers: true });
-      }
-      const overlayFile = resolveStaticFileInside(overlayBaseDir, url.pathname);
-      if (overlayFile) {
-        return net.fetch(pathToFileURL(overlayFile).href);
-      }
-      return new Response(null, { status: 404 });
-    }
-
-    // Serve static upstream Wallos assets and uploaded logos directly from disk in parallel
-    // so CSS/JS/fonts/images do not serialize on single-threaded PHP built-in server on Windows.
-    if (
-      (request.method === 'GET' || request.method === 'HEAD')
-      && url.pathname !== '/'
-      && !isWallosApiPath(url.pathname)
-      && !isWallosBlockedStaticPath(url.pathname)
-    ) {
-      const staticAsset = resolveStaticFileInside(wallosDataDir, url.pathname);
-      if (staticAsset) {
-        return net.fetch(pathToFileURL(staticAsset).href);
-      }
-    }
-
-    if (isWallosApiPath(url.pathname)) {
-      const origin = request.headers.get('origin');
-      if ((origin && origin !== renderer.origin) || request.headers.get('sec-fetch-site') === 'cross-site') {
-        return new Response(null, { status: 403 });
-      }
-    }
-
-    if (!backend) {
-      return Response.json(
-        { error: 'Wallos local PHP + SQLite3 service is not running.' },
-        { status: 503 },
-      );
-    }
 
 async function buildProtocolCookieHeader(url: string, requestCookie: string | null): Promise<string> {
   const stored = await session.defaultSession.cookies.get({ url });
@@ -278,6 +160,113 @@ async function persistProtocolSetCookies(originUrl: string, headers: Headers): P
     }
   }
 }
+
+void app.whenReady().then(async () => {
+  if (process.platform === 'darwin' && !IS_PRODUCTION_BUNDLE && windowIcon) {
+    app.dock?.setIcon(windowIcon);
+  }
+
+  backend = new WallosBackend({
+    appRoot,
+    userDataDir: app.getPath('userData'),
+    packaged: IS_PRODUCTION_BUNDLE,
+    injectNimiOverlay: true,
+    autoSetupLocalUser: true,
+  });
+  void backend.waitForReady().then(
+    ({ systemInfo }) => {
+      process.stdout.write(
+        `[wallos-backend] Ready: Wallos ${systemInfo.wallos_version} (PHP ${systemInfo.php_version}, SQLite ${systemInfo.sqlite_version})\n`,
+      );
+    },
+    (error: unknown) => {
+      process.stderr.write(`[wallos-backend] ${error instanceof Error ? error.message : String(error)}\n`);
+    },
+  );
+
+  registerNimiElectronAppBridge({
+    chromeHost,
+    appId: APP_ID,
+    allowedRendererUrls,
+    assetMediaPlatform: { protocol, webRequest: session.defaultSession.webRequest, webContents },
+    ipcMain,
+    onSessionReady: (services) => {
+      companion?.stop();
+      if (!backend) {
+        return;
+      }
+      const nextCompanion = new SubscriptionsCompanion(
+        services.integration,
+        backend,
+        () => new Date(),
+        () => buildProtocolCookieHeader(rendererUrl, null),
+      );
+      companion = nextCompanion;
+      void nextCompanion.serve().catch((error: unknown) => {
+        process.stderr.write(
+          `[wallos-subscriptions-companion] ${error instanceof Error ? error.message : 'Unavailable'}\n`,
+        );
+      });
+    },
+    onSessionInvalidated: () => {
+      companion?.stop();
+      companion = undefined;
+      resetAccountScopedRenderer();
+    },
+  });
+
+  const renderer = new URL(rendererUrl);
+  const overlayBaseDir = path.join(appRoot, 'dist', 'renderer');
+  const wallosDataDir = backend.getDataDir();
+
+  protocol.handle(renderer.protocol.slice(0, -1), async (request) => {
+    const url = new URL(request.url);
+    if (url.host !== renderer.host) {
+      return new Response(null, { status: 403 });
+    }
+
+    if (hasUnsafeRawRequestPath(url.pathname)) {
+      return new Response('Forbidden', { status: 403 });
+    }
+
+    // Serve our on-demand Nimi overlay assets under /_nimi/* (except /_nimi/api/* which goes to PHP)
+    if (url.pathname.startsWith('/_nimi/') && !url.pathname.startsWith('/_nimi/api/')) {
+      if (developmentRendererUrl) {
+        return net.fetch(request, { bypassCustomProtocolHandlers: true });
+      }
+      const overlayFile = resolveWallosOverlayStaticFile(overlayBaseDir, url.pathname);
+      if (overlayFile) {
+        return net.fetch(pathToFileURL(overlayFile).href);
+      }
+      return new Response(null, { status: 404 });
+    }
+
+    // Serve strictly allowlisted static upstream Wallos assets and uploaded logos directly from disk
+    // after canonicalization (realpathSync + allowlist + blocked-path checks).
+    if (
+      (request.method === 'GET' || request.method === 'HEAD')
+      && url.pathname !== '/'
+      && !isWallosApiPath(url.pathname)
+    ) {
+      const staticAsset = resolveWallosPublicStaticFile(wallosDataDir, url.pathname);
+      if (staticAsset) {
+        return net.fetch(pathToFileURL(staticAsset).href);
+      }
+    }
+
+    if (isWallosApiPath(url.pathname)) {
+      const origin = request.headers.get('origin');
+      if ((origin && origin !== renderer.origin) || request.headers.get('sec-fetch-site') === 'cross-site') {
+        return new Response(null, { status: 403 });
+      }
+    }
+
+    if (!backend) {
+      return Response.json(
+        { error: 'Wallos local PHP + SQLite3 service is not running.' },
+        { status: 503 },
+      );
+    }
 
     try {
       const cookieHeader = await buildProtocolCookieHeader(request.url, request.headers.get('cookie'));

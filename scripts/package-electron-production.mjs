@@ -50,6 +50,125 @@ function resolvePhpDirectoryForPackaging(appRoot) {
   throw new Error('Could not locate PHP 8.5 installation to bundle inside the Electron production package.');
 }
 
+function resolveMacosPhpDirectoryForPackaging(appRoot) {
+  const envDir = process.env.NIMI_MACOS_PHP_DIR?.trim();
+  if (envDir) {
+    const resolvedEnvDir = path.resolve(envDir);
+    if (!existsSync(path.join(resolvedEnvDir, 'php'))) {
+      throw new Error(
+        `NIMI_MACOS_PHP_DIR does not contain an executable "php" binary: ${resolvedEnvDir}`,
+      );
+    }
+    return resolvedEnvDir;
+  }
+  const localDir = path.join(appRoot, '.nimi', 'local', 'php');
+  if (existsSync(path.join(localDir, 'php'))) {
+    return localDir;
+  }
+  throw new Error(
+    'macOS (darwin-arm64) production packaging requires a self-contained portable arm64 PHP runtime directory '
+      + 'containing a "php" binary and required extensions '
+      + '(fileinfo, gd, intl, mbstring, pdo_sqlite, sqlite3, curl, openssl, zip). '
+      + 'Set NIMI_MACOS_PHP_DIR or stage the portable runtime at .nimi/local/php before packaging.',
+  );
+}
+
+function escapeIniValue(value) {
+  return value.replace(/\\/gu, '/').replace(/"/gu, '\\"');
+}
+
+async function probeStagedPhpExtensions(stagedPhpBin, stagingRoot, requiredExtensions, isWindows) {
+  const stagedPhpDir = path.dirname(stagedPhpBin);
+  const stagedExtDir = path.join(stagedPhpDir, 'ext');
+  const iniLines = [
+    '[PHP]',
+    'display_errors = Off',
+    'display_startup_errors = On',
+    'error_reporting = E_ALL & ~E_DEPRECATED',
+  ];
+  if (existsSync(stagedExtDir)) {
+    iniLines.push(`extension_dir = "${escapeIniValue(stagedExtDir)}"`);
+    for (const ext of requiredExtensions) {
+      const extFileName = isWindows ? `php_${ext}.dll` : `${ext}.so`;
+      if (existsSync(path.join(stagedExtDir, extFileName))) {
+        iniLines.push(`extension=${ext}`);
+      }
+    }
+  }
+  const probeIniPath = path.join(stagingRoot, 'staged-php-probe.ini');
+  await writeFile(probeIniPath, `${iniLines.join('\n')}\n`, 'utf8');
+
+  const systemRoot = process.env.SYSTEMROOT || 'C:\\Windows';
+  const cleanEnv = isWindows
+    ? {
+        SYSTEMROOT: systemRoot,
+        TEMP: process.env.TEMP || stagingRoot,
+        TMP: process.env.TMP || stagingRoot,
+        PATH: `${path.join(systemRoot, 'System32')};${systemRoot}`,
+      }
+    : {
+        HOME: process.env.HOME || stagingRoot,
+        TMPDIR: process.env.TMPDIR || stagingRoot,
+        PATH: '/usr/bin:/bin',
+      };
+
+  const result = await new Promise((resolve, reject) => {
+    const child = spawn(stagedPhpBin, ['-n', '-c', probeIniPath, '-m'], {
+      cwd: stagedPhpDir,
+      stdio: 'pipe',
+      windowsHide: true,
+      env: cleanEnv,
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk) => {
+      stdout += chunk.toString('utf8');
+    });
+    child.stderr.on('data', (chunk) => {
+      stderr += chunk.toString('utf8');
+    });
+    child.once('error', reject);
+    child.once('exit', (code, signal) => {
+      resolve({ code, signal, stdout, stderr });
+    });
+  });
+
+  if (result.code !== 0) {
+    throw new Error(
+      `Staged PHP probe failed (${result.signal || `exit ${String(result.code)}`}): ${(result.stderr || result.stdout).trim()}`,
+    );
+  }
+
+  if (/unable to load dynamic library|php startup:/iu.test(result.stderr)) {
+    throw new Error(`Staged PHP reported extension startup errors:\n${result.stderr.trim()}`);
+  }
+
+  const loadedModules = new Set();
+  let inModulesSection = false;
+  for (const rawLine of result.stdout.split(/\r?\n/u)) {
+    const line = rawLine.trim();
+    if (line === '[PHP Modules]') {
+      inModulesSection = true;
+      continue;
+    }
+    if (line.startsWith('[')) {
+      inModulesSection = false;
+      continue;
+    }
+    if (inModulesSection && line) {
+      loadedModules.add(line.toLowerCase());
+    }
+  }
+
+  const missingLoaded = requiredExtensions.filter((ext) => !loadedModules.has(ext.toLowerCase()));
+  if (missingLoaded.length > 0) {
+    throw new Error(
+      `Staged PHP (${stagedPhpBin}) failed to load required extensions: ${missingLoaded.join(', ')}.`
+        + (result.stderr.trim() ? `\nstderr: ${result.stderr.trim()}` : ''),
+    );
+  }
+}
+
 const MACOS_BUILD = process.platform === 'darwin' && process.arch === 'arm64';
 const NATIVE_PLATFORM = MACOS_BUILD ? 'darwin' : 'win32';
 const NATIVE_ARCH = MACOS_BUILD ? 'arm64' : 'x64';
@@ -92,17 +211,21 @@ const productionSourceRoot = path.join(stagingRoot, 'app');
 const packagerTempRoot = path.join(stagingRoot, 'packager');
 let packageCompleted = false;
 
-const WINDOWS_PHP_REQUIRED_EXTS = new Set([
-  'php_fileinfo.dll',
-  'php_gd.dll',
-  'php_intl.dll',
-  'php_mbstring.dll',
-  'php_pdo_sqlite.dll',
-  'php_sqlite3.dll',
-  'php_curl.dll',
-  'php_openssl.dll',
-  'php_zip.dll',
-]);
+const REQUIRED_PHP_EXTENSIONS = [
+  'fileinfo',
+  'gd',
+  'intl',
+  'mbstring',
+  'pdo_sqlite',
+  'sqlite3',
+  'curl',
+  'openssl',
+  'zip',
+];
+
+const WINDOWS_PHP_REQUIRED_EXTS = new Set(
+  REQUIRED_PHP_EXTENSIONS.map((ext) => `php_${ext}.dll`),
+);
 
 try {
   const icons = prepareElectronIcons(appRoot, { required: true });
@@ -214,15 +337,40 @@ try {
         }
       }
     }
+    const stagedPhpExe = path.join(wallosPhpResource, 'php.exe');
+    if (!existsSync(stagedPhpExe)) {
+      throw new Error(`Windows PHP staging failed: php.exe was not found in ${phpSourceDir}.`);
+    }
     const phpExtSrc = path.join(phpSourceDir, 'ext');
     const phpExtDst = path.join(wallosPhpResource, 'ext');
     await mkdir(phpExtDst, { recursive: true });
+    const missingExtDlls = [];
     for (const extFile of WINDOWS_PHP_REQUIRED_EXTS) {
       const candidate = path.join(phpExtSrc, extFile);
-      if (existsSync(candidate)) {
+      if (!existsSync(candidate)) {
+        missingExtDlls.push(extFile);
+      } else {
         await copyFile(candidate, path.join(phpExtDst, extFile));
       }
     }
+    if (missingExtDlls.length > 0) {
+      throw new Error(
+        `Missing required Windows PHP extension DLL(s) in ${phpExtSrc}: ${missingExtDlls.join(', ')}`,
+      );
+    }
+    await probeStagedPhpExtensions(stagedPhpExe, stagingRoot, REQUIRED_PHP_EXTENSIONS, true);
+  } else {
+    const macosPhpSourceDir = resolveMacosPhpDirectoryForPackaging(appRoot);
+    await cp(macosPhpSourceDir, wallosPhpResource, {
+      recursive: true,
+      dereference: true,
+      force: false,
+    });
+    const stagedPhpBin = path.join(wallosPhpResource, 'php');
+    if (!existsSync(stagedPhpBin)) {
+      throw new Error(`macOS PHP staging failed: php binary was not found in ${macosPhpSourceDir}.`);
+    }
+    await probeStagedPhpExtensions(stagedPhpBin, stagingRoot, REQUIRED_PHP_EXTENSIONS, false);
   }
 
   await mkdir(packagerTempRoot, { recursive: true });

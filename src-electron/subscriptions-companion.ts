@@ -126,6 +126,7 @@ export class SubscriptionsCompanion {
     private readonly integration: SubscriptionsIntegrationClient,
     private readonly backend: SubscriptionsBackendClient,
     private readonly nowProvider: () => Date = () => new Date(),
+    private readonly cookieProvider?: () => Promise<string | undefined>,
   ) {}
 
   getTargetRef(): string | undefined {
@@ -208,9 +209,17 @@ export class SubscriptionsCompanion {
           includeInactive = input.include_inactive;
         }
 
+        const headers: Record<string, string> = { 'x-nimi-companion': '1' };
+        if (this.cookieProvider) {
+          const cookieHeader = (await this.cookieProvider())?.trim();
+          if (cookieHeader) {
+            headers.cookie = cookieHeader;
+          }
+        }
+
         const resp = await this.backend.apiRequest('/_nimi/api/subscriptions', '', {
           method: 'GET',
-          headers: { 'x-nimi-companion': '1' },
+          headers,
           signal,
         });
         if (!resp.ok) {

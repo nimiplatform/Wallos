@@ -1,10 +1,23 @@
+import { spawn, spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import http from 'node:http';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { WallosBackend } from '../../src-electron/backend.js';
+import {
+  buildPhpIniContent,
+  hasUnsafeRawRequestPath,
+  isWallosAllowedPublicStaticPath,
+  isWallosBlockedStaticPath,
+  resolvePhpBinaryPath,
+  resolveWallosOverlayStaticFile,
+  resolveWallosPublicStaticFile,
+  resolveWallosRouterPath,
+  WallosBackend,
+} from '../../src-electron/backend.js';
 import {
   SUBSCRIPTIONS_OPERATIONS,
   SubscriptionsCompanion,
@@ -26,6 +39,73 @@ function extractCookieHeader(resp: Response): string {
     .map((entry) => entry.split(';', 1)[0]?.trim() || '')
     .filter(Boolean)
     .join('; ');
+}
+
+async function allocateFreeLoopbackPort(): Promise<number> {
+  return new Promise<number>((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.once('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      if (!addr || typeof addr === 'string') {
+        srv.close();
+        reject(new Error('Failed to allocate loopback port.'));
+        return;
+      }
+      const { port } = addr;
+      srv.close((err) => (err ? reject(err) : resolve(port)));
+    });
+  });
+}
+
+async function rawHttpGet(
+  port: number,
+  rawPath: string,
+  headers: Record<string, string>,
+): Promise<{ readonly status: number; readonly body: string }> {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        host: '127.0.0.1',
+        port,
+        method: 'GET',
+        path: rawPath,
+        headers,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer) => chunks.push(chunk));
+        res.on('end', () => {
+          resolve({
+            status: res.statusCode ?? 0,
+            body: Buffer.concat(chunks).toString('utf8'),
+          });
+        });
+      },
+    );
+    req.once('error', reject);
+    req.end();
+  });
+}
+
+function runPhpSqliteExec(phpBin: string, phpIniPath: string, dbFile: string, sql: string): void {
+  const res = spawnSync(
+    phpBin,
+    [
+      '-c',
+      phpIniPath,
+      '-r',
+      '$db = new SQLite3($argv[1]); $db->busyTimeout(5000); if (!$db->exec($argv[2])) { fwrite(STDERR, $db->lastErrorMsg()); exit(1); } $db->close();',
+      '--',
+      dbFile,
+      sql,
+    ],
+    { encoding: 'utf8', windowsHide: true },
+  );
+  if (res.status !== 0) {
+    throw new Error(`SQLite exec failed: ${res.stderr || res.stdout}`);
+  }
 }
 
 describe('Real Upstream Wallos PHP + SQLite3 Engine & Subscriptions Companion', () => {
@@ -355,5 +435,237 @@ describe('Real Upstream Wallos PHP + SQLite3 Engine & Subscriptions Companion', 
     expect(completedPayload.count).toBeGreaterThanOrEqual(2);
     expect(completedPayload.upcoming?.some((u) => u.name === 'Spotify Duo')).toBe(true);
     expect(unregisterProvider).toHaveBeenCalledWith({ targetRef: 'target:wallos-subs-1' });
+  });
+
+  it('blocks path traversal, private DB/WAL/SHM/session leaks, uploaded PHP execution, and CLI cronjobs in BOTH Electron static resolver and live wallos-router.php', async () => {
+    const dataDir = backend!.getDataDir();
+    const phpBin = resolvePhpBinaryPath(appRoot, false);
+    const phpIniPath = path.join(dataDir, 'php.ini');
+
+    // Plant realistic sensitive files & an uploaded PHP payload inside the live wallos-data dir.
+    await writeFile(path.join(dataDir, 'sessions', 'sess_test'), 'SECRET_SESSION_DATA', 'utf8');
+    await writeFile(path.join(dataDir, 'db', 'wallos.db-wal'), 'SECRET_WAL_DATA', 'utf8');
+    await writeFile(path.join(dataDir, 'db', 'wallos.db-shm'), 'SECRET_SHM_DATA', 'utf8');
+    await writeFile(path.join(dataDir, 'db', 'wallos.db-journal'), 'SECRET_JOURNAL_DATA', 'utf8');
+    await writeFile(path.join(dataDir, 'images', 'uploads', 'evil.php'), '<?php echo "EVIL_PHP_EXECUTED"; ?>', 'utf8');
+    await writeFile(path.join(dataDir, 'images', 'uploads', 'evil.phtml'), '<?php echo "EVIL_PHTML"; ?>', 'utf8');
+    await writeFile(path.join(dataDir, 'images', 'uploads', 'evil.phar'), 'EVIL_PHAR', 'utf8');
+    await writeFile(path.join(dataDir, 'images', '.hidden-secret'), 'HIDDEN_SECRET', 'utf8');
+    await writeFile(path.join(dataDir, 'styles', '.env'), 'SECRET_ENV=1', 'utf8');
+
+    // Attempt creating an in-tree symlink from /images/uploads/ -> /db/wallos.db to verify realpath defense.
+    const symlinkPath = path.join(dataDir, 'images', 'uploads', 'sym-leak.png');
+    let symlinkCreated = false;
+    try {
+      await symlink(path.join(dataDir, 'db', 'wallos.db'), symlinkPath, 'file');
+      symlinkCreated = true;
+    } catch {
+      // Windows environments without Developer Mode / SeCreateSymbolicLinkPrivilege may reject file symlinks.
+    }
+
+    // 1. Electron static asset resolver (canonicalized allowlist + blocked-path checks)
+    const blockedElectronPaths = [
+      '/images/..%2fsessions/sess_test',
+      '/images/..%2fdb/wallos.db-wal',
+      '/images/..%2fdb/wallos.db-shm',
+      '/./db/wallos.db',
+      '/images/..%5csessions%5csess_test',
+      '/styles/..%2fincludes/connect.php',
+      '/images/uploads/evil.php',
+      '/images/uploads/evil.phtml',
+      '/images/uploads/evil.phar',
+      '/endpoints/cronjobs/createdatabase.php',
+      '/db/wallos.db',
+      '/db/wallos.db-wal',
+      '/db/wallos.db-shm',
+      '/db/wallos.db-journal',
+      '/sessions/sess_test',
+      '/php.ini',
+      '/images/.hidden-secret',
+      '/styles/.env',
+      '/version.txt',
+      '/LICENSE.md',
+      '/images/siteicons/wallos.png%00.png',
+      '/images/%ZZ',
+      ...(symlinkCreated ? ['/images/uploads/sym-leak.png'] : []),
+    ];
+
+    for (const attackPath of blockedElectronPaths) {
+      expect(resolveWallosPublicStaticFile(dataDir, attackPath), `Electron resolver must reject ${attackPath}`).toBeNull();
+    }
+
+    expect(hasUnsafeRawRequestPath('/images/..%2fsessions/sess_test')).toBe(true);
+    expect(hasUnsafeRawRequestPath('/images/..%5csessions%5csess_test')).toBe(true);
+    expect(hasUnsafeRawRequestPath('/images/siteicons/wallos.png')).toBe(false);
+    expect(isWallosBlockedStaticPath('/db/wallos.db-wal')).toBe(true);
+    expect(isWallosBlockedStaticPath('/images/.hidden-secret')).toBe(true);
+    expect(isWallosAllowedPublicStaticPath('/styles/styles.css')).toBe(true);
+    expect(isWallosAllowedPublicStaticPath('/version.txt')).toBe(false);
+
+    // Legitimate public static assets MUST still resolve via Electron static resolver
+    expect(resolveWallosPublicStaticFile(dataDir, '/styles/styles.css')).not.toBeNull();
+    expect(resolveWallosPublicStaticFile(dataDir, '/scripts/common.js')).not.toBeNull();
+    expect(resolveWallosPublicStaticFile(dataDir, '/images/siteicons/wallos.png')).not.toBeNull();
+    expect(resolveWallosPublicStaticFile(dataDir, '/webfonts/fa-solid-900.woff2')).not.toBeNull();
+    expect(resolveWallosPublicStaticFile(dataDir, '/robots.txt')).not.toBeNull();
+
+    // Overlay static resolver must reject traversal and dotfiles while allowing /_nimi/* assets
+    const tempOverlayDir = await mkdtemp(path.join(os.tmpdir(), 'wallos-overlay-sec-'));
+    try {
+      await mkdir(path.join(tempOverlayDir, '_nimi'), { recursive: true });
+      await writeFile(path.join(tempOverlayDir, '_nimi', 'nimi-overlay.js'), 'console.log(1);', 'utf8');
+      await writeFile(path.join(tempOverlayDir, '_nimi', '.secret'), 'NO', 'utf8');
+      await writeFile(path.join(tempOverlayDir, 'index.html'), '<html></html>', 'utf8');
+      expect(resolveWallosOverlayStaticFile(tempOverlayDir, '/_nimi/nimi-overlay.js')).not.toBeNull();
+      expect(resolveWallosOverlayStaticFile(tempOverlayDir, '/_nimi/..%2findex.html')).toBeNull();
+      expect(resolveWallosOverlayStaticFile(tempOverlayDir, '/_nimi/.secret')).toBeNull();
+    } finally {
+      await rm(tempOverlayDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+
+    // 2. Live PHP 8.5 wallos-router.php with RAW un-normalized HTTP request paths (preserving /./, ..%2f, ..%5c)
+    const rawPort = await allocateFreeLoopbackPort();
+    const testHostKey = 'wallos-security-regression-test-host-key-0123456789abcdef';
+    const routerPath = resolveWallosRouterPath(appRoot, false);
+    const rawIniPath = path.join(dataDir, 'php-raw-test.ini');
+    await writeFile(rawIniPath, buildPhpIniContent(phpBin, dataDir), 'utf8');
+
+    const rawServer = spawn(
+      phpBin,
+      ['-c', rawIniPath, '-S', `127.0.0.1:${rawPort}`, '-t', dataDir, routerPath],
+      {
+        cwd: dataDir,
+        stdio: 'pipe',
+        windowsHide: true,
+        env: {
+          ...process.env,
+          WALLOS_DOCROOT: dataDir,
+          WALLOS_NIMI_HOST_KEY: testHostKey,
+          WALLOS_NIMI_OVERLAY: '0',
+        },
+      },
+    );
+    rawServer.stdout.on('data', () => {});
+    rawServer.stderr.on('data', () => {});
+
+    try {
+      // Wait for raw PHP router server to respond on /_nimi/api/health
+      let ready = false;
+      for (let attempt = 0; attempt < 50; attempt += 1) {
+        try {
+          const probe = await rawHttpGet(rawPort, '/_nimi/api/health', { 'x-nimi-host-key': testHostKey });
+          if (probe.status === 200) {
+            ready = true;
+            break;
+          }
+        } catch {
+          // Retry until server binds.
+        }
+        await new Promise((r) => setTimeout(r, 80));
+      }
+      expect(ready).toBe(true);
+
+      const blockedLivePaths = [
+        '/images/..%2fsessions/sess_test',
+        '/images/..%2fdb/wallos.db-wal',
+        '/images/..%2fdb/wallos.db-shm',
+        '/./db/wallos.db',
+        '/images/..%5csessions%5csess_test',
+        '/styles/..%2fincludes/connect.php',
+        '/images/uploads/evil.php',
+        '/endpoints/cronjobs/createdatabase.php',
+        '/images/uploads/evil.phtml',
+        '/images/uploads/evil.phar',
+        '/images/.hidden-secret',
+        '/styles/.env',
+        '/db/wallos.db-wal',
+        '/db/wallos.db-shm',
+        '/db/wallos.db-journal',
+        '/version.txt',
+        '/LICENSE.md',
+        ...(symlinkCreated ? ['/images/uploads/sym-leak.png'] : []),
+      ];
+
+      for (const attackPath of blockedLivePaths) {
+        const res = await rawHttpGet(rawPort, attackPath, { 'x-nimi-host-key': testHostKey });
+        expect(res.status, `Live wallos-router.php must return 403 for ${attackPath}`).toBe(403);
+        expect(res.body).not.toContain('EVIL_PHP_EXECUTED');
+        expect(res.body).not.toContain('SECRET_SESSION_DATA');
+        expect(res.body).not.toContain('SECRET_WAL_DATA');
+        expect(res.body).not.toContain('SECRET_SHM_DATA');
+      }
+
+      // Public static assets MUST still return 200 OK
+      for (const allowedPath of [
+        '/styles/styles.css',
+        '/images/siteicons/wallos.png',
+        '/webfonts/fa-solid-900.woff2',
+        '/robots.txt',
+      ]) {
+        const okRes = await rawHttpGet(rawPort, allowedPath, { 'x-nimi-host-key': testHostKey });
+        expect(okRes.status, `Live wallos-router.php must return 200 for ${allowedPath}`).toBe(200);
+        expect(okRes.body.length).toBeGreaterThan(0);
+      }
+    } finally {
+      rawServer.kill();
+      await rm(rawIniPath, { force: true }).catch(() => undefined);
+    }
+
+    // 3. M1 Companion Auth: when login_disabled = 0, x-nimi-companion: 1 without valid session cookie MUST return 401
+    // First obtain a real authenticated PHP session cookie while login_disabled = 1
+    const loginAutoResp = await backend!.apiRequest('/login.php', '', {
+      headers: { 'x-nimi-forwarded-host': 'wallos.invalid', 'x-forwarded-proto': 'https' },
+    });
+    expect(loginAutoResp.status).toBe(302);
+    const authenticatedSessionCookies = extractCookieHeader(loginAutoResp);
+    expect(authenticatedSessionCookies).toContain('PHPSESSID=');
+
+    // Enable password login (login_disabled = 0)
+    runPhpSqliteExec(phpBin, phpIniPath, dbPath, 'UPDATE admin SET login_disabled = 0 WHERE id = 1;');
+    try {
+      // Unauthenticated companion request MUST fail closed with 401
+      const unauthCompanionResp = await backend!.apiRequest('/_nimi/api/subscriptions', '', {
+        headers: { 'x-nimi-companion': '1' },
+      });
+      expect(unauthCompanionResp.status).toBe(401);
+
+      // Companion with forged/invalid cookies MUST also fail closed with 401
+      const forgedCompanionResp = await backend!.apiRequest('/_nimi/api/subscriptions', '', {
+        headers: {
+          'x-nimi-companion': '1',
+          cookie: 'PHPSESSID=invalid-session-id; wallos_login=local|wrong-token|2',
+        },
+      });
+      expect(forgedCompanionResp.status).toBe(401);
+
+      // SubscriptionsCompanion without forwarded Electron cookies rejects with WALLOS_REQUEST_401
+      const mockIntegration: SubscriptionsIntegrationClient = {
+        registerProvider: vi.fn(),
+        pollProvider: vi.fn(),
+        completeProvider: vi.fn(),
+        unregisterProvider: vi.fn(),
+      };
+      const unauthCompanion = new SubscriptionsCompanion(mockIntegration, backend!);
+      await expect(
+        unauthCompanion.executeOperation('subscriptions.list_upcoming', '{}', new AbortController().signal),
+      ).rejects.toThrow('WALLOS_REQUEST_401');
+
+      // SubscriptionsCompanion WITH valid authenticated session cookie forwarded succeeds cleanly
+      const authCompanion = new SubscriptionsCompanion(
+        mockIntegration,
+        backend!,
+        () => new Date(),
+        async () => authenticatedSessionCookies,
+      );
+      const authOutcome = (await authCompanion.executeOperation(
+        'subscriptions.list_upcoming',
+        JSON.stringify({ days_ahead: 30 }),
+        new AbortController().signal,
+      )) as { count: number; upcoming: Array<{ name: string }> };
+      expect(authOutcome.count).toBeGreaterThanOrEqual(2);
+      expect(authOutcome.upcoming.some((u) => u.name === 'Spotify Duo')).toBe(true);
+    } finally {
+      runPhpSqliteExec(phpBin, phpIniPath, dbPath, 'UPDATE admin SET login_disabled = 1 WHERE id = 1;');
+    }
   });
 });

@@ -98,10 +98,14 @@ if ($decodedPath === '/_nimi/api/subscriptions') {
     $isCompanion = ($_SERVER['HTTP_X_NIMI_COMPANION'] ?? '') === '1';
     $userId = 0;
 
-    if ($isCompanion) {
-        $firstUser = $db->querySingle('SELECT id FROM user ORDER BY id ASC LIMIT 1');
-        $userId = $firstUser !== false && $firstUser !== null ? (int) $firstUser : 0;
-    } else {
+    $hasSessionCookie = isset($_COOKIE[session_name()])
+        && is_string($_COOKIE[session_name()])
+        && $_COOKIE[session_name()] !== '';
+    $hasRememberCookie = isset($_COOKIE['wallos_login'])
+        && is_string($_COOKIE['wallos_login'])
+        && $_COOKIE['wallos_login'] !== '';
+
+    if (!$isCompanion || $hasSessionCookie || $hasRememberCookie) {
         $secondsInMonth = 30 * 24 * 60 * 60;
         if (session_status() === PHP_SESSION_NONE) {
             session_set_cookie_params([
@@ -113,17 +117,21 @@ if ($decodedPath === '/_nimi/api/subscriptions') {
         }
         if (isset($_SESSION['loggedin']) && $_SESSION['loggedin'] === true && wallos_session_identity_is_current($db)) {
             $userId = (int) ($_SESSION['userId'] ?? 0);
-        } else {
+        } elseif ($hasRememberCookie) {
             $restored = restoreSessionFromRememberMeCookie($db);
             if (is_array($restored) && isset($restored['id'])) {
                 $userId = (int) $restored['id'];
-            } else {
-                $loginDisabled = (int) $db->querySingle('SELECT login_disabled FROM admin LIMIT 1');
-                if ($loginDisabled === 1) {
-                    $firstUser = $db->querySingle('SELECT id FROM user ORDER BY id ASC LIMIT 1');
-                    $userId = $firstUser !== false && $firstUser !== null ? (int) $firstUser : 0;
-                }
             }
+        }
+    }
+
+    // Only auto-select user #1 when single-user login_disabled === 1.
+    // When password login is enabled (login_disabled === 0), require a valid authenticated session cookie.
+    if ($userId <= 0) {
+        $loginDisabled = (int) $db->querySingle('SELECT login_disabled FROM admin LIMIT 1');
+        if ($loginDisabled === 1) {
+            $firstUser = $db->querySingle('SELECT id FROM user ORDER BY id ASC LIMIT 1');
+            $userId = $firstUser !== false && $firstUser !== null ? (int) $firstUser : 0;
         }
     }
 
@@ -271,22 +279,12 @@ if ($decodedPath === '/_nimi/api/subscriptions') {
     exit;
 }
 
-// Security deny-list matching upstream Wallos .htaccess / nginx.conf + Nimi local runtime files.
-$normalizedPath = '/' . ltrim(str_replace('\\', '/', $decodedPath), '/');
-$lowerPath = strtolower($normalizedPath);
-$blockedPrefixes = ['/db/', '/.tmp/', '/sessions/', '/includes/', '/migrations/', '/libs/'];
-foreach ($blockedPrefixes as $prefix) {
-    if (str_starts_with($lowerPath, $prefix) || $lowerPath === rtrim($prefix, '/')) {
-        http_response_code(403);
-        header('Content-Type: text/plain; charset=utf-8');
-        echo 'Forbidden';
-        exit;
-    }
-}
+// Reject raw or decoded paths containing backslashes, traversal segments ('..'), or non-rooted paths.
 if (
-    in_array($lowerPath, ['/php.ini', '/php-errors.log', '/.wallos-sync-stamp', '/.htaccess'], true)
-    || preg_match('/\.(db|sqlite|sqlite3|ini|log)$/i', $lowerPath) === 1
-    || (str_starts_with($lowerPath, '/images/uploads/') && str_ends_with($lowerPath, '.php'))
+    !str_starts_with($decodedPath, '/')
+    || str_contains($requestPath, '\\')
+    || str_contains($decodedPath, '\\')
+    || in_array('..', explode('/', $decodedPath), true)
 ) {
     http_response_code(403);
     header('Content-Type: text/plain; charset=utf-8');
@@ -294,38 +292,128 @@ if (
     exit;
 }
 
+$isBlockedCanonicalPath = static function (string $canonicalRel): bool {
+    $lower = strtolower($canonicalRel);
+    // Block dotfiles/dotdirs anywhere in the canonical path.
+    if (str_contains($lower, '/.')) {
+        return true;
+    }
+    $blockedPrefixes = [
+        '/db/',
+        '/.tmp/',
+        '/sessions/',
+        '/includes/',
+        '/migrations/',
+        '/libs/',
+        '/endpoints/cronjobs/',
+    ];
+    foreach ($blockedPrefixes as $prefix) {
+        if (str_starts_with($lower, $prefix) || $lower === rtrim($prefix, '/')) {
+            return true;
+        }
+    }
+    if (
+        in_array($lower, ['/php.ini', '/php-errors.log', '/.wallos-sync-stamp', '/.htaccess'], true)
+        || preg_match('/\.(db|db-wal|db-shm|db-journal|sqlite[a-z0-9_-]*|ini|log|bak|sql|phtml|phar)$/i', $lower) === 1
+    ) {
+        return true;
+    }
+    // Block PHP execution anywhere inside /images/ (prevents uploaded PHP execution under /images/uploads/).
+    if (str_starts_with($lower, '/images/') && str_ends_with($lower, '.php')) {
+        return true;
+    }
+    return false;
+};
+
+$isAllowedPublicStaticPath = static function (string $canonicalRel): bool {
+    $lower = strtolower($canonicalRel);
+    foreach (['/styles/', '/scripts/', '/images/', '/webfonts/'] as $prefix) {
+        if (str_starts_with($lower, $prefix)) {
+            return true;
+        }
+    }
+    return in_array($lower, ['/manifest.json', '/favicon.ico', '/robots.txt', '/service-worker.js'], true);
+};
+
 // Resolve directory index '/' -> '/index.php'
-$targetRelPath = $normalizedPath === '/' ? '/index.php' : $normalizedPath;
+$normalizedInputPath = '/' . ltrim($decodedPath, '/');
+$targetRelPath = $normalizedInputPath === '/' ? '/index.php' : $normalizedInputPath;
+
+// Canonicalize via realpath() FIRST and enforce all security rules on the canonical docroot-relative path.
 $candidatePath = realpath($docRootReal . DIRECTORY_SEPARATOR . ltrim($targetRelPath, '/'));
-$docPrefix = $docRootReal . DIRECTORY_SEPARATOR;
+$docPrefix = rtrim($docRootReal, DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR;
 $withinDocRoot = $candidatePath !== false && (
     PHP_OS_FAMILY === 'Windows'
         ? stripos($candidatePath, $docPrefix) === 0
         : str_starts_with($candidatePath, $docPrefix)
 );
 
-if (!$withinDocRoot || !is_file($candidatePath)) {
+if ($candidatePath !== false && !$withinDocRoot) {
+    http_response_code(403);
+    header('Content-Type: text/plain; charset=utf-8');
+    echo 'Forbidden';
+    exit;
+}
+
+if ($candidatePath === false) {
+    // Non-existent target: still fail closed with 403 for blocked canonical locations so existence is never leaked.
+    $lexicalParts = [];
+    foreach (explode('/', $targetRelPath) as $part) {
+        if ($part === '' || $part === '.') {
+            continue;
+        }
+        $lexicalParts[] = $part;
+    }
+    $lexicalRel = '/' . implode('/', $lexicalParts);
+    if ($isBlockedCanonicalPath($lexicalRel)) {
+        http_response_code(403);
+        header('Content-Type: text/plain; charset=utf-8');
+        echo 'Forbidden';
+        exit;
+    }
     http_response_code(404);
     header('Content-Type: text/plain; charset=utf-8');
     echo 'Not Found';
     exit;
 }
 
-// Serve static non-PHP files directly via PHP built-in server when not intercepted by Electron.
-if (!str_ends_with(strtolower($candidatePath), '.php')) {
+$canonicalRel = '/' . str_replace('\\', '/', substr($candidatePath, strlen($docPrefix)));
+
+if ($isBlockedCanonicalPath($canonicalRel)) {
+    http_response_code(403);
+    header('Content-Type: text/plain; charset=utf-8');
+    echo 'Forbidden';
+    exit;
+}
+
+if (!is_file($candidatePath)) {
+    http_response_code(404);
+    header('Content-Type: text/plain; charset=utf-8');
+    echo 'Not Found';
+    exit;
+}
+
+// Serve static non-PHP files directly via PHP built-in server ONLY if strictly in the public static allowlist.
+if (!str_ends_with(strtolower($canonicalRel), '.php')) {
+    if (!$isAllowedPublicStaticPath($canonicalRel)) {
+        http_response_code(403);
+        header('Content-Type: text/plain; charset=utf-8');
+        echo 'Forbidden';
+        exit;
+    }
     return false;
 }
 
-// Execute real upstream Wallos PHP script with exact SCRIPT_FILENAME / SCRIPT_NAME / PHP_SELF / CWD.
+// Execute real upstream Wallos PHP script with canonical SCRIPT_FILENAME / SCRIPT_NAME / PHP_SELF / CWD.
 $_SERVER['SCRIPT_FILENAME'] = $candidatePath;
-$_SERVER['SCRIPT_NAME'] = $targetRelPath;
-$_SERVER['PHP_SELF'] = $targetRelPath;
+$_SERVER['SCRIPT_NAME'] = $canonicalRel;
+$_SERVER['PHP_SELF'] = $canonicalRel;
 chdir(dirname($candidatePath));
 
 // Upstream login.php omits exit() after header("Location: .") when login_disabled == 1,
 // which proceeds into OIDC queries against the already-closed SQLite3 handle on PHP 8.5.
 // Handle the login_disabled == 1 auto-login cleanly here with an explicit exit().
-if ($targetRelPath === '/login.php' && ($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'GET') {
+if (strtolower($canonicalRel) === '/login.php' && ($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'GET') {
     $dbPath = $docRootReal . DIRECTORY_SEPARATOR . 'db' . DIRECTORY_SEPARATOR . 'wallos.db';
     if (is_file($dbPath)) {
         require_once $docRootReal . DIRECTORY_SEPARATOR . 'includes' . DIRECTORY_SEPARATOR . 'session_identity.php';

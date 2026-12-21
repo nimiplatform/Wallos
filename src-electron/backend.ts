@@ -1,6 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { existsSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { cp, mkdir, readFile, writeFile } from 'node:fs/promises';
 import net from 'node:net';
 import os from 'node:os';
@@ -48,7 +48,7 @@ const FORWARDED_REQUEST_HEADERS = [
   'x-csrf-token',
 ] as const;
 
-const REQUIRED_WINDOWS_EXTENSIONS = [
+const REQUIRED_PHP_EXTENSIONS = [
   'fileinfo',
   'gd',
   'intl',
@@ -67,14 +67,71 @@ const PROTECTED_STATIC_PREFIXES = [
   '/includes/',
   '/migrations/',
   '/libs/',
+  '/endpoints/cronjobs/',
 ] as const;
 
+const PUBLIC_STATIC_ALLOWED_PREFIXES = [
+  '/styles/',
+  '/scripts/',
+  '/images/',
+  '/webfonts/',
+] as const;
+
+const PUBLIC_STATIC_ALLOWED_EXACT_FILES = new Set<string>([
+  '/manifest.json',
+  '/favicon.ico',
+  '/robots.txt',
+  '/service-worker.js',
+]);
+
+const BLOCKED_STATIC_EXTENSIONS_RE =
+  /\.(?:php|phtml|phar|db|db-wal|db-shm|db-journal|sqlite[a-z0-9_-]*|ini|log|bak|sql)$/iu;
+
 export function isWallosApiPath(pathname: string): boolean {
-  return pathname.startsWith('/api/') || pathname.startsWith('/_nimi/api/');
+  const lower = pathname.toLowerCase();
+  return lower.startsWith('/api/') || lower.startsWith('/_nimi/api/');
 }
 
-export function isWallosBlockedStaticPath(pathname: string): boolean {
-  const lower = pathname.toLowerCase();
+function isPathWithinDir(targetPath: string, baseDir: string): boolean {
+  const prefix = baseDir.endsWith(path.sep) ? baseDir : `${baseDir}${path.sep}`;
+  return process.platform === 'win32'
+    ? targetPath.toLowerCase().startsWith(prefix.toLowerCase())
+    : targetPath.startsWith(prefix);
+}
+
+export function hasUnsafeRawRequestPath(urlPathname: string): boolean {
+  if (!urlPathname || urlPathname.includes('\0') || urlPathname.includes('\\')) {
+    return true;
+  }
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(urlPathname);
+  } catch {
+    return true;
+  }
+  if (!decoded.startsWith('/') || decoded.includes('\0') || decoded.includes('\\') || decoded.includes(':')) {
+    return true;
+  }
+  return decoded.split('/').some((segment) => segment === '..');
+}
+
+export function isWallosBlockedStaticPath(canonicalRelPosix: string): boolean {
+  if (
+    !canonicalRelPosix
+    || !canonicalRelPosix.startsWith('/')
+    || canonicalRelPosix.includes('\0')
+    || canonicalRelPosix.includes('\\')
+  ) {
+    return true;
+  }
+  const segments = canonicalRelPosix.split('/');
+  for (let i = 1; i < segments.length; i += 1) {
+    const seg = segments[i] ?? '';
+    if (seg === '.' || seg === '..' || seg.startsWith('.')) {
+      return true;
+    }
+  }
+  const lower = canonicalRelPosix.toLowerCase();
   for (const prefix of PROTECTED_STATIC_PREFIXES) {
     if (lower.startsWith(prefix) || lower === prefix.slice(0, -1)) {
       return true;
@@ -85,8 +142,98 @@ export function isWallosBlockedStaticPath(pathname: string): boolean {
     || lower === '/php-errors.log'
     || lower === '/.wallos-sync-stamp'
     || lower === '/.htaccess'
-    || /\.(?:php|db|sqlite|sqlite3|ini|log)$/iu.test(lower)
+    || BLOCKED_STATIC_EXTENSIONS_RE.test(lower)
   );
+}
+
+export function isWallosAllowedPublicStaticPath(canonicalRelPosix: string): boolean {
+  if (isWallosBlockedStaticPath(canonicalRelPosix)) {
+    return false;
+  }
+  const lower = canonicalRelPosix.toLowerCase();
+  if (PUBLIC_STATIC_ALLOWED_EXACT_FILES.has(lower)) {
+    return true;
+  }
+  for (const prefix of PUBLIC_STATIC_ALLOWED_PREFIXES) {
+    if (lower.startsWith(prefix)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function resolveCanonicalFileInside(
+  baseDir: string,
+  urlPathname: string,
+): { readonly realPath: string; readonly relPosix: string } | null {
+  if (hasUnsafeRawRequestPath(urlPathname)) {
+    return null;
+  }
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(urlPathname);
+  } catch {
+    return null;
+  }
+  let realBase: string;
+  try {
+    realBase = realpathSync(path.resolve(baseDir));
+  } catch {
+    return null;
+  }
+  const resolved = path.resolve(realBase, `.${decoded}`);
+  if (!isPathWithinDir(resolved, realBase)) {
+    return null;
+  }
+  let realTarget: string;
+  try {
+    realTarget = realpathSync(resolved);
+  } catch {
+    return null;
+  }
+  if (!isPathWithinDir(realTarget, realBase)) {
+    return null;
+  }
+  try {
+    if (!statSync(realTarget).isFile()) {
+      return null;
+    }
+  } catch {
+    return null;
+  }
+  const relFromBase = path.relative(realBase, realTarget);
+  if (!relFromBase || relFromBase.startsWith('..') || path.isAbsolute(relFromBase)) {
+    return null;
+  }
+  const relPosix = `/${relFromBase.split(path.sep).join('/')}`;
+  return { realPath: realTarget, relPosix };
+}
+
+export function resolveWallosPublicStaticFile(baseDir: string, urlPathname: string): string | null {
+  const resolved = resolveCanonicalFileInside(baseDir, urlPathname);
+  if (!resolved) {
+    return null;
+  }
+  if (!isWallosAllowedPublicStaticPath(resolved.relPosix)) {
+    return null;
+  }
+  return resolved.realPath;
+}
+
+export function resolveWallosOverlayStaticFile(baseDir: string, urlPathname: string): string | null {
+  const resolved = resolveCanonicalFileInside(baseDir, urlPathname);
+  if (!resolved) {
+    return null;
+  }
+  const lower = resolved.relPosix.toLowerCase();
+  if (
+    !lower.startsWith('/_nimi/')
+    || lower.startsWith('/_nimi/api/')
+    || isWallosBlockedStaticPath(resolved.relPosix)
+  ) {
+    return null;
+  }
+  return resolved.realPath;
 }
 
 function escapeIniValue(value: string): string {
@@ -196,9 +343,9 @@ export function buildPhpIniContent(phpBin: string, dataDir: string): string {
 
   if (existsSync(extDir)) {
     lines.push(`extension_dir = "${escapeIniValue(extDir)}"`);
-    for (const ext of REQUIRED_WINDOWS_EXTENSIONS) {
-      const dllPath = path.join(extDir, `php_${ext}.dll`);
-      if (existsSync(dllPath)) {
+    for (const ext of REQUIRED_PHP_EXTENSIONS) {
+      const extFileName = process.platform === 'win32' ? `php_${ext}.dll` : `${ext}.so`;
+      if (existsSync(path.join(extDir, extFileName))) {
         lines.push(`extension=${ext}`);
       }
     }
