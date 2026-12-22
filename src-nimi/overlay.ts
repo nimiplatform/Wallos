@@ -1,4 +1,5 @@
-import { initNimiShellForWallos } from './shell-bootstrap.js';
+import type { NimiShellElement } from '@nimiplatform/app-shell';
+import { attachWallosShellLifecycle, initNimiShellForWallos } from './shell-bootstrap.js';
 import {
   describeFrequency,
   fetchLiveWallosSnapshot,
@@ -48,7 +49,7 @@ function createElement<K extends keyof HTMLElementTagNameMap>(
   return el;
 }
 
-function mountSubscriptionCopilotModal(): void {
+function mountSubscriptionCopilotModal(shell: NimiShellElement | null): void {
   if (document.getElementById('wallos-nimi-copilot-root')) {
     return;
   }
@@ -168,7 +169,8 @@ function mountSubscriptionCopilotModal(): void {
   document.body.append(root);
 
   let latestSnapshot: WallosLiveSnapshot | null = null;
-  let activeAbort: AbortController | null = null;
+  let activeAuditAbort: AbortController | null = null;
+  let activeLedgerAbort: AbortController | null = null;
   let boundLedgerTargetRef: string | undefined;
 
   const presetPrompts = [
@@ -315,6 +317,42 @@ function mountSubscriptionCopilotModal(): void {
     }
   };
 
+  const abortActiveWork = () => {
+    if (activeAuditAbort) {
+      activeAuditAbort.abort();
+      activeAuditAbort = null;
+    }
+    if (activeLedgerAbort) {
+      activeLedgerAbort.abort();
+      activeLedgerAbort = null;
+    }
+    auditBtn.disabled = false;
+    cancelBtn.hidden = true;
+    discoverBtn.disabled = false;
+    recordBtn.disabled = !latestSnapshot || latestSnapshot.subscriptions.length === 0;
+  };
+
+  const clearNimiSessionScopedState = () => {
+    abortActiveWork();
+    boundLedgerTargetRef = undefined;
+    populateTargets([]);
+    ledgerStatus.textContent = '';
+    outputBox.hidden = true;
+    outputBox.textContent = '';
+    setNotice(null);
+  };
+
+  const shellLifecycle = attachWallosShellLifecycle(shell, {
+    onTransientDisconnect: () => {
+      // Abort dropped in-flight network requests while preserving user prompt draft,
+      // completed output, and local Wallos SQLite view.
+      abortActiveWork();
+    },
+    onSessionCleared: () => {
+      clearNimiSessionScopedState();
+    },
+  });
+
   const openModal = () => {
     syncThemeClass();
     backdrop.hidden = false;
@@ -324,8 +362,7 @@ function mountSubscriptionCopilotModal(): void {
   };
 
   const closeModal = () => {
-    activeAbort?.abort();
-    activeAbort = null;
+    abortActiveWork();
     backdrop.hidden = true;
   };
 
@@ -362,14 +399,18 @@ function mountSubscriptionCopilotModal(): void {
   });
 
   cancelBtn.addEventListener('click', () => {
-    activeAbort?.abort();
+    activeAuditAbort?.abort();
   });
 
   auditBtn.addEventListener('click', async () => {
-    if (activeAbort) return;
+    if (activeAuditAbort) return;
+    const runEpoch = shellLifecycle.getAccountEpoch();
     setNotice(null);
     if (!latestSnapshot) {
       await loadSnapshot();
+      if (!shellLifecycle.isCurrentEpoch(runEpoch) || backdrop.hidden) {
+        return;
+      }
     }
     if (!latestSnapshot) {
       setNotice('Could not read live Wallos subscriptions.', true);
@@ -377,7 +418,7 @@ function mountSubscriptionCopilotModal(): void {
     }
 
     const controller = new AbortController();
-    activeAbort = controller;
+    activeAuditAbort = controller;
     auditBtn.disabled = true;
     cancelBtn.hidden = false;
     outputBox.hidden = false;
@@ -389,9 +430,15 @@ function mountSubscriptionCopilotModal(): void {
         snapshot: latestSnapshot,
         signal: controller.signal,
         onDelta: (text) => {
-          outputBox.textContent = text;
+          if (!controller.signal.aborted && shellLifecycle.isCurrentEpoch(runEpoch)) {
+            outputBox.textContent = text;
+          }
         },
       });
+
+      if (controller.signal.aborted || !shellLifecycle.isCurrentEpoch(runEpoch)) {
+        return;
+      }
 
       if (result.status === 'completed') {
         outputBox.textContent = result.text;
@@ -406,19 +453,30 @@ function mountSubscriptionCopilotModal(): void {
         setNotice(result.message, true);
       }
     } catch (error) {
-      setNotice(error instanceof Error ? error.message : 'AI audit failed.', true);
+      if (!controller.signal.aborted && shellLifecycle.isCurrentEpoch(runEpoch)) {
+        setNotice(error instanceof Error ? error.message : 'AI audit failed.', true);
+      }
     } finally {
-      activeAbort = null;
-      auditBtn.disabled = false;
-      cancelBtn.hidden = true;
+      if (activeAuditAbort === controller) {
+        activeAuditAbort = null;
+        auditBtn.disabled = false;
+        cancelBtn.hidden = true;
+      }
     }
   });
 
   discoverBtn.addEventListener('click', async () => {
+    const reqEpoch = shellLifecycle.getAccountEpoch();
+    activeLedgerAbort?.abort();
+    const controller = new AbortController();
+    activeLedgerAbort = controller;
     discoverBtn.disabled = true;
     ledgerStatus.textContent = 'Checking connected ezBookkeeping ledgers...';
     try {
-      const resp = await listEzBookkeepingTargets();
+      const resp = await listEzBookkeepingTargets({ signal: controller.signal });
+      if (controller.signal.aborted || !shellLifecycle.isCurrentEpoch(reqEpoch)) {
+        return;
+      }
       if (!resp.ok) {
         ledgerStatus.textContent = resp.message;
         return;
@@ -428,9 +486,14 @@ function mountSubscriptionCopilotModal(): void {
         ? `Found ${resp.targets.length} ezBookkeeping ledger target(s).`
         : 'No ezBookkeeping ledger is currently open in Nimi.';
     } catch (error) {
-      ledgerStatus.textContent = error instanceof Error ? error.message : 'Could not query ezBookkeeping targets.';
+      if (!controller.signal.aborted && shellLifecycle.isCurrentEpoch(reqEpoch)) {
+        ledgerStatus.textContent = error instanceof Error ? error.message : 'Could not query ezBookkeeping targets.';
+      }
     } finally {
-      discoverBtn.disabled = false;
+      if (activeLedgerAbort === controller) {
+        activeLedgerAbort = null;
+        discoverBtn.disabled = false;
+      }
     }
   });
 
@@ -440,6 +503,10 @@ function mountSubscriptionCopilotModal(): void {
       ledgerStatus.textContent = 'Select a subscription first.';
       return;
     }
+    const reqEpoch = shellLifecycle.getAccountEpoch();
+    activeLedgerAbort?.abort();
+    const controller = new AbortController();
+    activeLedgerAbort = controller;
     recordBtn.disabled = true;
     ledgerStatus.textContent = `Recording ${selected.name} in ezBookkeeping...`;
     try {
@@ -447,7 +514,11 @@ function mountSubscriptionCopilotModal(): void {
         subscription: selected,
         date: dateInput.value || selected.nextPayment,
         ...(boundLedgerTargetRef !== undefined ? { preferredTargetRef: boundLedgerTargetRef } : {}),
+        signal: controller.signal,
       });
+      if (controller.signal.aborted || !shellLifecycle.isCurrentEpoch(reqEpoch)) {
+        return;
+      }
       if (outcome.status === 'completed') {
         boundLedgerTargetRef = outcome.targetRef;
         ledgerStatus.textContent = `Recorded ${outcome.entry.amount.toFixed(2)} ${outcome.entry.currency} in ${outcome.entry.accountName || 'ezBookkeeping'}.`;
@@ -457,9 +528,14 @@ function mountSubscriptionCopilotModal(): void {
         ledgerStatus.textContent = outcome.message;
       }
     } catch (error) {
-      ledgerStatus.textContent = error instanceof Error ? error.message : 'Could not record in ezBookkeeping.';
+      if (!controller.signal.aborted && shellLifecycle.isCurrentEpoch(reqEpoch)) {
+        ledgerStatus.textContent = error instanceof Error ? error.message : 'Could not record in ezBookkeeping.';
+      }
     } finally {
-      recordBtn.disabled = false;
+      if (activeLedgerAbort === controller) {
+        activeLedgerAbort = null;
+        recordBtn.disabled = !latestSnapshot || latestSnapshot.subscriptions.length === 0;
+      }
     }
   });
 }
@@ -468,9 +544,9 @@ function boot(): void {
   if (typeof window === 'undefined' || typeof document === 'undefined' || window.self !== window.top) {
     return;
   }
-  initNimiShellForWallos();
+  const shell = initNimiShellForWallos();
   if (!isEmbeddedOrAuthPage()) {
-    mountSubscriptionCopilotModal();
+    mountSubscriptionCopilotModal(shell);
   }
 }
 

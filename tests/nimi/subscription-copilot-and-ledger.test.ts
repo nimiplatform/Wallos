@@ -1,6 +1,11 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { NimiRequireRuntimeResult } from '@nimiplatform/app-shell';
 import {
+  attachWallosShellLifecycle,
+  type WallosShellSnapshotLike,
+  type WallosShellTargetLike,
+} from '../../src-nimi/shell-lifecycle.js';
+import {
   AUDITOR_SLOT_ID,
   EZBOOKKEEPING_LEDGER_INTEGRATION_ID,
   EZBOOKKEEPING_RECORD_OPERATION,
@@ -417,5 +422,180 @@ describe('ezBookkeeping ledger.record_transaction integration & strict preferred
         operation: EZBOOKKEEPING_RECORD_OPERATION,
       }),
     );
+  });
+});
+
+describe('App Shell 0.28.0 Wallos lifecycle & monotonic accountEpoch write-back protection', () => {
+  const makeMockShell = (
+    initialSnapshot: WallosShellSnapshotLike | null = null,
+  ): EventTarget & WallosShellTargetLike & { snapshot: WallosShellSnapshotLike | null } => {
+    const target = new EventTarget() as EventTarget & WallosShellTargetLike & {
+      snapshot: WallosShellSnapshotLike | null;
+    };
+    target.snapshot = initialSnapshot;
+    return target;
+  };
+
+  it('handles late-mount snapshot.revoked === true immediately and never treats snapshot.view === null without revocation as revocation', () => {
+    // 1. Late-mount revoked snapshot triggers immediate session clear and monotonic epoch bump
+    const revokedShell = makeMockShell({ revoked: true, view: null });
+    const cleared: Array<{ reason: string; epoch: number }> = [];
+    const revokedCtrl = attachWallosShellLifecycle(revokedShell, {
+      onSessionCleared: (reason, epoch) => cleared.push({ reason, epoch }),
+    });
+    expect(cleared).toEqual([{ reason: 'revoked', epoch: 1 }]);
+    expect(revokedCtrl.getAccountEpoch()).toBe(1);
+    expect(revokedCtrl.getActiveViewKey()).toBeNull();
+    revokedCtrl.detach();
+
+    // 2. `snapshot.view === null` WITHOUT `snapshot.revoked === true` MUST NOT clear session or bump epoch
+    const guestShell = makeMockShell({ revoked: false, view: null });
+    const onGuestClear = vi.fn();
+    const guestCtrl = attachWallosShellLifecycle(guestShell, {
+      onSessionCleared: onGuestClear,
+    });
+    guestShell.dispatchEvent(
+      new CustomEvent('nimi:state-change', { detail: { snapshot: { revoked: false, view: null } } }),
+    );
+    expect(onGuestClear).not.toHaveBeenCalled();
+    expect(guestCtrl.getAccountEpoch()).toBe(0);
+    guestCtrl.detach();
+  });
+
+  it('avoids first-time connect wipe (retained: false), tracks stable viewKey across transient disconnect/reconnect, and clears on session-changed / direct viewKey switch with monotonic accountEpoch', async () => {
+    const shell = makeMockShell({ revoked: false, view: null });
+    const onConnected = vi.fn();
+    const onTransientDisconnect = vi.fn();
+    const cleared: Array<{ reason: string; epoch: number }> = [];
+
+    const lifecycle = attachWallosShellLifecycle(shell, {
+      onConnected,
+      onTransientDisconnect,
+      onSessionCleared: (reason, epoch) => cleared.push({ reason, epoch }),
+    });
+
+    // 1. First-time connect arrives with retained: false -> MUST NOT trigger clear (fixes fava/grocy bug)
+    shell.dispatchEvent(
+      new CustomEvent('nimi:scope-change', {
+        detail: {
+          scope: { viewKey: 'connection-1' },
+          viewKey: 'view-wallos-a',
+          retained: false,
+          reason: 'connected',
+        },
+      }),
+    );
+    expect(onConnected).toHaveBeenCalledTimes(1);
+    expect(cleared).toEqual([]);
+    expect(lifecycle.getActiveViewKey()).toBe('view-wallos-a');
+    expect(lifecycle.getAccountEpoch()).toBe(0);
+
+    // 2. Transient disconnect (retained: true, same viewKey) -> aborts active network work without clearing session
+    shell.dispatchEvent(
+      new CustomEvent('nimi:scope-change', {
+        detail: {
+          scope: null,
+          viewKey: 'view-wallos-a',
+          retained: true,
+          reason: 'transient-disconnect',
+        },
+      }),
+    );
+    expect(onTransientDisconnect).toHaveBeenCalledTimes(1);
+    expect(cleared).toEqual([]);
+    expect(lifecycle.getAccountEpoch()).toBe(0);
+
+    // 3. Reconnect on SAME stable viewKey with NEW ephemeral scope.viewKey -> MUST NOT clear
+    shell.dispatchEvent(
+      new CustomEvent('nimi:scope-change', {
+        detail: {
+          scope: { viewKey: 'connection-2' },
+          viewKey: 'view-wallos-a',
+          retained: true,
+          reason: 'connected',
+        },
+      }),
+    );
+    expect(onConnected).toHaveBeenCalledTimes(2);
+    expect(cleared).toEqual([]);
+    expect(lifecycle.getAccountEpoch()).toBe(0);
+
+    // 4. Direct connected viewKey switch (`view-wallos-a` -> `view-wallos-b`) clears old session & bumps epoch
+    const epochBeforeSwitch = lifecycle.getAccountEpoch();
+    let releaseStaleStream!: () => void;
+    const writtenDeltas: string[] = [];
+    const abortCtrl = new AbortController();
+
+    const auditPromise = runSubscriptionAuditStream({
+      prompt: 'Audit fictional streaming subscriptions',
+      snapshot: SAMPLE_SNAPSHOT,
+      signal: abortCtrl.signal,
+      onDelta: (text) => {
+        if (lifecycle.isCurrentEpoch(epochBeforeSwitch)) {
+          writtenDeltas.push(text);
+        }
+      },
+      requireRuntimeFn: vi.fn().mockResolvedValue({
+        ok: true,
+        scope: {
+          signal: new AbortController().signal,
+          client: {
+            ai: {
+              text: {
+                streamTurn: vi.fn().mockResolvedValue({
+                  cancel: vi.fn(),
+                  async *[Symbol.asyncIterator]() {
+                    await new Promise<void>((resolve) => {
+                      releaseStaleStream = resolve;
+                    });
+                    yield { type: 'delta', text: 'STALE_ACCOUNT_A_AUDIT' };
+                    yield { type: 'completed' };
+                  },
+                }),
+              },
+            },
+          },
+        },
+      } as unknown as NimiRequireRuntimeResult),
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    shell.dispatchEvent(
+      new CustomEvent('nimi:scope-change', {
+        detail: {
+          scope: { viewKey: 'connection-3' },
+          viewKey: 'view-wallos-b',
+          retained: false,
+          reason: 'connected',
+        },
+      }),
+    );
+    abortCtrl.abort();
+    releaseStaleStream();
+    await auditPromise;
+
+    expect(cleared).toEqual([{ reason: 'view-switched', epoch: 1 }]);
+    expect(lifecycle.isCurrentEpoch(epochBeforeSwitch)).toBe(false);
+    expect(lifecycle.getActiveViewKey()).toBe('view-wallos-b');
+    expect(writtenDeltas).toEqual([]);
+
+    // 5. `session-changed` clears session & increments epoch monotonically
+    shell.dispatchEvent(
+      new CustomEvent('nimi:scope-change', {
+        detail: {
+          scope: null,
+          viewKey: null,
+          retained: false,
+          reason: 'session-changed',
+        },
+      }),
+    );
+    expect(cleared).toEqual([
+      { reason: 'view-switched', epoch: 1 },
+      { reason: 'session-changed', epoch: 2 },
+    ]);
+    expect(lifecycle.getAccountEpoch()).toBe(2);
+    expect(lifecycle.getActiveViewKey()).toBeNull();
+    lifecycle.detach();
   });
 });
