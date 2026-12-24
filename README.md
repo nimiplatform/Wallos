@@ -1,3 +1,9 @@
+> **Independent Nimi adaptation** of [ellite/Wallos](https://github.com/ellite/Wallos)
+>
+> Nimi maintains this unofficial fork. No upstream endorsement is implied. [Report issues with this version to Nimi](https://github.com/nimiplatform/nimi/issues).
+>
+> Upstream maintainers are welcome to take over the integration. We honor requests to remove it even when the license allows continued use. [Adaptation policy](https://github.com/nimiplatform/nimi/blob/main/OPEN_SOURCE_ADAPTATIONS.md) · [ecosystem@nimi.ai](mailto:ecosystem@nimi.ai)
+
 # Wallos (Nimi Native Desktop App)
 
 Real upstream [Wallos](https://github.com/ellite/Wallos) (`v6.2.0`, PHP 8.3+ + SQLite3) packaged as a local-first Nimi `native` Electron App.

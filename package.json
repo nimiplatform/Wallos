@@ -11,7 +11,7 @@
   "author": "Henrique (ellite) and Wallos contributors; Nimi adaptation contributors",
   "license": "GPL-3.0-or-later",
   "bugs": {
-    "url": "https://github.com/nimiplatform/wallos/issues"
+    "url": "https://github.com/nimiplatform/nimi/issues"
   },
   "packageManager": "pnpm@10.34.9",
   "engines": {

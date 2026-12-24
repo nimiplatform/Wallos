@@ -39,5 +39,5 @@ Operations are granted individually in Nimi Home, never replayed automatically, 
 
 ## Help & Upstream Project
 
-- Wallos Nimi adaptation & issue tracker: https://github.com/nimiplatform/wallos/issues
+- [Nimi fork](https://github.com/nimiplatform/Wallos) · [Report an issue](https://github.com/nimiplatform/nimi/issues)
 - Upstream Wallos project (GPL-3.0): https://github.com/ellite/Wallos
